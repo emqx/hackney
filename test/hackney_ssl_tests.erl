@@ -11,6 +11,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include("hackney_lib.hrl").
+-include_lib("public_key/include/public_key.hrl").
 
 
 setup() -> ok.
@@ -54,13 +55,74 @@ stop(_) ->
 cacertfile() ->
   filename:join(filename:dirname(code:which(?MODULE)), "cacerts.pem").
 
+%% A local TLS server presents a certificate for `*.wildcard.test'. The
+%% client sends the hostname to check as SNI, so the test needs no DNS.
+%% A wildcard matches exactly one label.
 wildcard_cert(_) ->
-    URL = <<"https://friendpaste.com">>,
-    Resp = case hackney:get(URL) of
-             {ok, _, _, _} -> valid;
-             _ -> error
-           end,
-    ?_assertEqual(Resp, valid).
+    #{server_config := ServerOpts, client_config := ClientOpts} =
+        public_key:pkix_test_data(
+          #{server_chain =>
+                #{root => key_opts(),
+                  peer => key_opts() ++
+                      [{extensions,
+                            [#'Extension'{extnID = ?'id-ce-subjectAltName',
+                                          extnValue = [{dNSName, "*.wildcard.test"}],
+                                          critical = false}]}]},
+            client_chain => #{root => key_opts(), peer => key_opts()}}),
+    {ok, LSock} = ssl:listen(0, [{active, false}, {reuseaddr, true}, binary
+                                 | ServerOpts]),
+    {ok, {_, Port}} = ssl:sockname(LSock),
+    Server = spawn_link(fun() -> accept_loop(LSock) end),
+    ok = ssl:controlling_process(LSock, Server),
+    URL = <<"https://localhost:", (integer_to_binary(Port))/binary, "/">>,
+    CAFile = filename:join(filename:dirname(code:which(?MODULE)), "wildcard_ca.pem"),
+    ok = file:write_file(CAFile, public_key:pem_encode(
+                                   [{'Certificate', Der, not_encrypted}
+                                    || Der <- proplists:get_value(cacerts, ClientOpts)])),
+    Request =
+        fun(Host) ->
+                SSLOpts = [{cacertfile, CAFile},
+                           {server_name_indication, Host}],
+                case hackney:get(URL, [], <<>>, [{ssl_options, SSLOpts}]) of
+                    {ok, 200, _, _} -> valid;
+                    _ -> error
+                end
+        end,
+    Results = [{Host, Request(Host)} || Host <- ["foo.wildcard.test",
+                                                 "a.b.wildcard.test",
+                                                 "wildcard.test",
+                                                 "foo.other.test"]],
+    unlink(Server),
+    exit(Server, kill),
+    ok = file:delete(CAFile),
+    ?_assertEqual([{"foo.wildcard.test", valid},
+                   {"a.b.wildcard.test", error},
+                   {"wildcard.test", error},
+                   {"foo.other.test", error}],
+                  Results).
+
+key_opts() ->
+    [{key, {namedCurve, secp256r1}}, {digest, sha256}].
+
+accept_loop(LSock) ->
+    case ssl:transport_accept(LSock) of
+        {ok, TSock} ->
+            spawn(fun() -> serve(TSock) end),
+            accept_loop(LSock);
+        {error, _} ->
+            ok
+    end.
+
+serve(TSock) ->
+    case ssl:handshake(TSock, 5000) of
+        {ok, Sock} ->
+            _ = ssl:recv(Sock, 0, 5000),
+            _ = ssl:send(Sock, <<"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n"
+                                 "connection: close\r\n\r\n">>),
+            ssl:close(Sock);
+        {error, _} ->
+            ok
+    end.
 
 custom_ssl_opts_hostname_verification(_) ->
     URL = <<"https://www.googleapis.com">>,
